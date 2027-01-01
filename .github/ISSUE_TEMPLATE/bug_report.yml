@@ -1,0 +1,56 @@
+name: Bug report
+description: Something is wrong, or the numbers look off
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for helping. Russian is fine too. Please crop screenshots so that no private windows or names are visible.
+  - type: input
+    id: mac
+    attributes:
+      label: Mac model
+      description: Run `sysctl -n hw.model` in Terminal, or see Apple menu → About This Mac
+      placeholder: MacBookPro18,1
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: 27.2.1
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: NotchFPS version
+      description: The first line of the app menu
+      placeholder: 1.0.0
+    validations:
+      required: true
+  - type: dropdown
+    id: display
+    attributes:
+      label: Which displays are in use?
+      options:
+        - Built-in only
+        - Built-in and external
+        - External only
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: If a number looks wrong, say what the pill showed and what was on the screen at that moment.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log (optional)
+      description: |
+        Quit NotchFPS, run the command below for half a minute while the problem happens, then paste the output.
+        It contains FPS, ping, watts and battery readings only.
+        `NOTCHFPS_LOG=1 /Applications/NotchFPS.app/Contents/MacOS/NotchFPS`
+      render: text
