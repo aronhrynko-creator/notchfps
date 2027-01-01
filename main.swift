@@ -75,19 +75,22 @@ extension NSScreen {
 
 final class FrameCounter {
     private typealias CopyInGroup = @convention(c) (CFString, CFString?, UInt64, UInt64, UInt64) -> Unmanaged<CFMutableDictionary>?
-    private typealias Subscribe = @convention(c) (UnsafeRawPointer?, CFMutableDictionary, UnsafeMutablePointer<Unmanaged<CFMutableDictionary>?>, UInt64, CFTypeRef?) -> UnsafeMutableRawPointer?
-    private typealias Sample = @convention(c) (UnsafeMutableRawPointer, CFMutableDictionary, CFTypeRef?) -> Unmanaged<CFDictionary>?
+    private typealias Subscribe = @convention(c) (UnsafeRawPointer?, CFMutableDictionary, UnsafeMutablePointer<Unmanaged<CFMutableDictionary>?>, UInt64, CFTypeRef?) -> Unmanaged<CFTypeRef>?
+    private typealias Sample = @convention(c) (CFTypeRef, CFMutableDictionary, CFTypeRef?) -> Unmanaged<CFDictionary>?
     private typealias IntValue = @convention(c) (CFDictionary, Int32) -> Int64
+
+    // Loaded once: counters are created again after every sleep and display change
+    private static let library = dlopen("/usr/lib/libIOReport.dylib", RTLD_NOW)
 
     private let sample: Sample
     private let intValue: IntValue
-    private let subscription: UnsafeMutableRawPointer
+    private let subscription: CFTypeRef   // released together with the counter
     private let channels: CFMutableDictionary
 
     /// group: "DCP" is the built-in display, "DCPEXT0", "DCPEXT1"… are external ones.
     init?(group: String, sub kind: String) {
         guard !Mac.simulates("no-counters"),
-              let lib = dlopen("/usr/lib/libIOReport.dylib", RTLD_NOW),
+              let lib = Self.library,
               let copySym = dlsym(lib, "IOReportCopyChannelsInGroup"),
               let subSym = dlsym(lib, "IOReportCreateSubscription"),
               let sampleSym = dlsym(lib, "IOReportCreateSamples"),
@@ -97,7 +100,7 @@ final class FrameCounter {
         guard let found = unsafeBitCast(copySym, to: CopyInGroup.self)(group as CFString, kind as CFString, 0, 0, 0)?.takeRetainedValue()
         else { return nil }
         var out: Unmanaged<CFMutableDictionary>?
-        guard let sub = unsafeBitCast(subSym, to: Subscribe.self)(nil, found, &out, 0, nil),
+        guard let sub = unsafeBitCast(subSym, to: Subscribe.self)(nil, found, &out, 0, nil)?.takeRetainedValue(),
               let subscribed = out?.takeRetainedValue() else { return nil }
         subscription = sub
         channels = subscribed
@@ -125,14 +128,18 @@ struct Meter {
 
     private var points: [Tick] = []
     private var scanStuck: Double?    // since when the screen has not refreshed under a moving cursor
-    private var lastScan = 0.0, lastSwap = 0.0
+    private var lastScan = 0.0, lastSwap = 0.0, lastMove = 0.0
+    private var gameWasLive = false   // the game was drawing steadily when its last frame came
     private var lastFreeze: (end: Double, length: Double)?
 
     mutating func reset() { self = Meter() }
 
     mutating func add(_ p: Tick) {
         // The counter was reset (sleep, display change): start over
-        if let last = points.last, p.swaps < last.swaps || p.scans < last.scans { reset() }
+        // Entering or leaving a game: frames of the previous app say nothing about the new one
+        if let last = points.last, p.swaps < last.swaps || p.scans < last.scans || p.game != last.game { reset() }
+        // The cursor rested: that time must not count as a freeze when it moves again
+        if p.moved { if p.t - lastMove > Self.freezeLimit { scanStuck = nil }; lastMove = p.t }
         if let last = points.last {
             if p.scans != last.scans { scanStuck = nil; lastScan = p.t }
             else {
@@ -141,9 +148,13 @@ struct Meter {
                 // A window server delay counts only if the screen stood still as well
                 if p.serverDelay >= Self.freezeLimit { note(length: min(p.serverDelay, p.t - lastScan), end: p.t) }
             }
-            if p.swaps != last.swaps { lastSwap = p.t }
-            // A game draws continuously: a pause after live frames is a stutter
-            else if p.game && last.game && rate(\.swaps) >= 15 { note(length: p.t - lastSwap, end: p.t) }
+            if p.swaps != last.swaps {
+                lastSwap = p.t
+                gameWasLive = p.game && last.t - points[0].t >= 0.5 && rate(\.swaps) >= 15
+            }
+            // A game draws continuously: a pause after live frames is a stutter, a longer one is a static screen.
+            // The rate is the one before the pause: during the pause it drops, and slow games would be missed
+            else if gameWasLive && p.t - lastSwap <= 1 { note(length: p.t - lastSwap, end: p.t) }
         } else { lastScan = p.t; lastSwap = p.t }
         points.append(p)
         // One-second window: keep a single point older than that
@@ -161,8 +172,8 @@ struct Meter {
         return Double(b[keyPath: key] - a[keyPath: key]) / (b.t - a.t)
     }
 
-    /// Screen refreshes per second, used to pick the busiest external display
-    var refreshRate: Double { rate(\.scans) }
+    /// Used to pick the busiest external display: new frames in a game, screen refreshes otherwise
+    var activity: Double { rate(points.last?.game == true ? \.swaps : \.scans) }
 
     func reading() -> Reading? {
         guard let a = points.first, let b = points.last, b.t - a.t >= 0.4 else { return nil }
@@ -266,14 +277,21 @@ enum Ping {
 
     static func tcp(timeout: Double = 1.5) -> Double? {
         let c = NWConnection(host: NWEndpoint.Host(host), port: 443, using: .tcp)
+        let queue = DispatchQueue(label: "notchfps.tcp")   // ms is touched only here
         let done = DispatchSemaphore(value: 0)
         var ms: Double?
         let start = CACurrentMediaTime()
-        c.stateUpdateHandler = { if case .ready = $0 { ms = (CACurrentMediaTime() - start) * 1000; done.signal() } }
-        c.start(queue: DispatchQueue(label: "notchfps.tcp"))
-        let ok = done.wait(timeout: .now() + timeout) == .success
+        c.stateUpdateHandler = {
+            switch $0 {
+            case .ready: ms = (CACurrentMediaTime() - start) * 1000; done.signal()
+            case .failed: done.signal()
+            default: break
+            }
+        }
+        c.start(queue: queue)
+        let answered = done.wait(timeout: .now() + timeout) == .success
         c.cancel()
-        return ok ? ms : nil
+        return queue.sync { answered ? ms : nil }
     }
 
     static func text(_ ms: Double?) -> String {
@@ -513,7 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // One meter per display: adding up two monitors would inflate the number
         var displays: [(swap: FrameCounter, scan: FrameCounter, meter: Meter)] = []
         var cursor = CGPoint.zero
-        var quietUntil = 0.0, shownAt = 0.0
+        var quietUntil = 0.0, shownAt = 0.0, openedAt = 0.0
         while true {
             autoreleasepool {
                 lock.lock(); let reset = needsReset, builtIn = useBuiltIn, game = gameInFront; needsReset = false; lock.unlock()
@@ -524,7 +542,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               let scan = FrameCounter(group: group, sub: "scanout"), scan.total() != nil else { return nil }
                         return (swap, scan, Meter())
                     }
-                    quietUntil = CACurrentMediaTime() + 1.5   // a hiccup after sleep or a display change is normal
+                    openedAt = CACurrentMediaTime()
+                    quietUntil = openedAt + 1.5   // a hiccup after sleep or a display change is normal
                 }
                 // How fast the window server answers
                 let asked = CACurrentMediaTime()
@@ -544,11 +563,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                 scrolling: scrolling, game: game, serverDelay: delay))
                 }
                 guard measured else {
+                    // The counters may not answer right after wake-up: try again instead of showing "? FPS" forever
+                    if now - openedAt > 10 { lock.lock(); needsReset = true; lock.unlock() }
                     if now - shownAt >= 0.5 { shownAt = now; show(nil) }
                     return
                 }
                 // The built-in display is always the only one here; among external ones the busiest wins
-                if now - shownAt >= 0.5, let r = displays.max(by: { $0.meter.refreshRate < $1.meter.refreshRate })?.meter.reading() {
+                if now - shownAt >= 0.5, let r = displays.max(by: { $0.meter.activity < $1.meter.activity })?.meter.reading() {
                     shownAt = now
                     show(r)
                     if logging { print("fps=\(r.fps.map(String.init) ?? "idle") \(r.mood) freeze=\(r.freeze.map { String(format: "%.2f", $0) } ?? "-") moved=\(moved) game=\(game) server=\(String(format: "%.1f", delay * 1000))ms"); fflush(stdout) }
@@ -660,10 +681,24 @@ func selftest() -> Never {
     let played = run(2, swap: 60, scan: 120, game: true)
     r = { var m = played; for i in 1...8 { m.add(.init(t: 2 + Double(i) * 0.05, swaps: 120, scans: 240 + Int64(i * 6), game: true)) }; return m.reading() }()
     check("game stuck for 0.4 s is a freeze", (r?.freeze ?? 0) >= 0.35, r)
+    for fps in [16.0, 18, 30] {
+        var m = run(3, swap: fps, scan: 120, game: true); let n = Int64(3 * fps)
+        for i in 1...8 { m.add(.init(t: 3 + Double(i) * 0.05, swaps: n, scans: 360 + Int64(i * 6), game: true)) }
+        r = m.reading(); check("game at \(Int(fps)) FPS stuck for 0.4 s is a freeze", (r?.freeze ?? 0) >= 0.3, r)
+    }
+    r = { var m = Meter(); for i in 0...16 { m.add(.init(t: Double(i) * 0.05, swaps: i == 0 ? 0 : 1, scans: Int64(i * 6), game: true)) }; return m.reading() }()
+    check("a single frame of a loading game is not a freeze", r != nil && r?.freeze == nil, r)
     r = run(3, swap: 0, scan: 60, game: true).reading(); check("game on a static title screen is not a freeze", r?.freeze == nil, r)
     let stuck = run(1.2, swap: 1, scan: 1, moved: true)
     r = run(4, swap: 120, scan: 120, moved: true, from: stuck, t0: 1.25, f0: 10).reading(); check("freeze is over: green", r?.mood == .good && r?.freeze == nil, r)
     r = run(1, swap: 120, scan: 120, from: run(2, swap: 120, scan: 120, f0: 9999), t0: 2.05).reading(); check("counter reset", r?.fps == 120, r)
+    r = { var m = run(2, swap: 118, scan: 120)
+        for i in 1...10 { m.add(.init(t: 2 + Double(i) * 0.05, swaps: 236, scans: 240 + Int64(i * 6), game: true)) }; return m.reading() }()
+    check("switching from an animation to a loading game is not a freeze", r != nil && r?.freeze == nil, r)
+    r = { var m = Meter()
+        for (t, scans, moved) in [(0, 100, true), (0.05, 100, true), (2, 100, false), (2.05, 100, true), (2.1, 106, true), (2.5, 154, true)] as [(Double, Int64, Bool)] {
+            m.add(.init(t: t, swaps: 5, scans: scans, moved: moved)) }; return m.reading() }()
+    check("cursor moves after a rest: the rest is not a freeze", r != nil && r?.freeze == nil, r)
     func time(_ p: Double, _ ma: Double, charging: Bool = true, model: String = "MacBookPro18,1") -> Double? {
         var c = ChargeTime(model: model); return c.update(percent: p, charging: charging, milliamps: ma, capacity: 7069)
     }

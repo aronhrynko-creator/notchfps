@@ -42,7 +42,7 @@ An easy way to show FPS is to count the ticks of an app's own timer. An early ve
 
 ## Install
 
-1. Download `NotchFPS-1.0.0.zip` from [Releases](../../releases) and unpack it.
+1. Download `NotchFPS-1.0.1.zip` from [Releases](../../releases) and unpack it.
 2. Move `NotchFPS.app` to the **Applications** folder.
 3. Open it. The first time, macOS will stop it, see below.
 
@@ -85,12 +85,13 @@ That is everything: the app is a single file in Applications. It installs no hel
 - It does not need Screen Recording or Accessibility access and does not look at what is on your screen.
 - It never asks for an administrator password and does not change macOS security settings. The password in the first-launch steps above is asked by macOS itself, not by NotchFPS.
 - No third-party libraries: only Apple frameworks that ship with macOS. The code is one file, [main.swift](main.swift).
-- There is no installer. Each release comes with a SHA-256 checksum; compare it with `shasum -a 256 NotchFPS-1.0.0.zip`.
+- There is no installer. Each release comes with a SHA-256 checksum; compare it with `shasum -a 256 NotchFPS-1.0.1.zip`.
 
 ## Known limits
 
 - **Private Apple interface.** Frames are read through IOReport, which Apple does not document. A macOS update may break it. The pill then shows `? FPS`; ping and watts keep working.
 - **Games and freezes** are covered by the built-in self-test with artificial data. They have not been checked in real games yet.
+- **Which apps count as games:** those in the Games category, from Steam, and Roblox. In any other app the number can be too high while you move the mouse, because cursor refreshes are counted too.
 - **External displays** are untested. While the built-in display is on, only that one is measured. With the lid closed, or on a desktop Mac, the busiest display is shown.
 - **MacBooks without a notch** get the pill in the middle of the menu bar. This was checked only by simulation.
 - **Time to 80%** works only on `MacBookPro18,1`, the model whose charging was actually measured. Elsewhere it stays hidden rather than guess.
